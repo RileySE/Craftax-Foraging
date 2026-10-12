@@ -189,7 +189,7 @@ def build_parser():
     parser.add_argument('--connectome_freeze', action=argparse.BooleanOptionalAction, default=False,
                         help="Freeze the constrained weights at their initial values throughout training. Does not change the initialization on its own — combine with --connectome_init, --connectome_zero_init, --connectome_mask_init or --sparse_default_init to control what values are frozen.")
     parser.add_argument('--connectome_freeze_zeros', action=argparse.BooleanOptionalAction, default=False,
-                        help="Freeze only the entries whose connectome target is zero at their initial values; non-zero-target entries train normally. Under --sparse_default_init the frozen entries are instead the zeros of that init's random pattern. Does not change the initialization on its own — combine with --connectome_init, --connectome_zero_init, --connectome_mask_init or --sparse_default_init, each of which starts the frozen entries at zero (without one they are frozen at the default initializer's values). With --no_init_diags, frozen diagonal entries keep their drawn non-zero values instead, since freezing follows the targets or pattern, not the initial values.")
+                        help="Freeze only the entries whose connectome target is zero at their initial values; non-zero-target entries train normally. Under --sparse_default_init the frozen entries are instead the zeros of that init's random pattern. Does not change the initialization on its own — combine with --connectome_init, --connectome_zero_init, --connectome_mask_init or --sparse_default_init, each of which starts the frozen entries at zero (without one they are frozen at the default initializer's values). With --no_init_diags, frozen diagonal entries keep their drawn non-zero values instead, since freezing follows the targets or pattern, not the initial values. With --exclude_self_weights no diagonal entry is frozen.")
     parser.add_argument('--connectome_randomize_targets', action=argparse.BooleanOptionalAction, default=False,
                         help="Replace the loaded connectome targets with a randomized matrix that preserves the global zero fraction and the distribution of non-zero values; the seed for the shuffle is taken from --seed. Block-sorted to match the default loss, or left unsorted under --fixed_connectome_targets so the control matches that loss's target layout.")
     parser.add_argument('--connectome_uniform_targets', action=argparse.BooleanOptionalAction, default=False,
@@ -274,15 +274,19 @@ def build_parser():
                              "for that) or which weights train. With --connectome_freeze_zeros, a diagonal entry "
                              "outside the init's support (a zero target, or outside --sparse_default_init's "
                              "pattern) is therefore frozen at its drawn non-zero value for the whole run rather "
-                             "than at zero. Requires --connectome_init, "
+                             "than at zero (unless --exclude_self_weights, which leaves the diagonal unfrozen). "
+                             "Requires --connectome_init, "
                              "--connectome_zero_init, --sparse_default_init or --connectome_mask_init, since it has "
                              "nothing to modify otherwise.")
     parser.add_argument('--exclude_self_weights', action=argparse.BooleanOptionalAction, default=False,
                         help="Exclude each unit's self weight (the diagonal of the RNN hidden-to-hidden kernel) from "
                              "the connectome constraint loss: the diagonal is zeroed before the block-sorted "
                              "comparison, so self weights receive no constraint gradient and do not compete with "
-                             "other weights for target slots. Requires the connectome targets (incompatible with "
-                             "--no_connectome).")
+                             "other weights for target slots. Under --connectome_freeze_zeros the self weights are "
+                             "also left out of the freeze, so a diagonal entry with a zero target (or outside "
+                             "--sparse_default_init's pattern) starts at its initial value but trains; "
+                             "--connectome_freeze still freezes the whole kernel. Requires the connectome targets "
+                             "(incompatible with --no_connectome).")
     parser.add_argument('--fixed_connectome_targets', action=argparse.BooleanOptionalAction, default=False,
                         help="Use the non-sorted connectome constraint loss: each hidden-to-hidden weight [i, j] is "
                              "compared directly against target [i, j], a fixed per-weight target for the whole run, "
@@ -1323,6 +1327,13 @@ def make_train(config):
                 trainable_elem_mask = sparse_init_mask.astype(weight_targets.dtype)
             else:
                 trainable_elem_mask = (weight_targets != 0).astype(weight_targets.dtype)
+            if config.get('EXCLUDE_SELF_WEIGHTS', False):
+                # Self weights are outside the constraint, so none of them is
+                # frozen: a diagonal entry that starts at zero still trains.
+                trainable_elem_mask = jnp.maximum(
+                    trainable_elem_mask,
+                    jnp.eye(*trainable_elem_mask.shape, dtype=trainable_elem_mask.dtype),
+                )
 
             def _mask_init(params):
                 return optax.EmptyState()
