@@ -42,9 +42,14 @@ else:
 # layout-agnostic kLoop fusions). Disabling split-K autotuning removes the
 # rewrite entirely; on the 1024-env config it measured within noise of the
 # default. XLA_FLAGS must be set before JAX initializes its backend, and an
-# explicit setting from the environment wins.
+# explicit setting from the environment wins. Newer XLA (checked: jaxlib
+# 0.12.1) has no such flag and aborts at backend init on unknown XLA_FLAGS,
+# so only set it on the jaxlib 0.4.x line it was needed for.
+from importlib.metadata import version as _pkg_version
+
 _xla_flags = os.environ.get("XLA_FLAGS", "")
-if "xla_gpu_enable_split_k_autotuning" not in _xla_flags:
+_jaxlib_version = tuple(int(v) for v in _pkg_version("jaxlib").split(".")[:2])
+if _jaxlib_version < (0, 5) and "xla_gpu_enable_split_k_autotuning" not in _xla_flags:
     os.environ["XLA_FLAGS"] = (
         _xla_flags + " --xla_gpu_enable_split_k_autotuning=false"
     ).strip()
