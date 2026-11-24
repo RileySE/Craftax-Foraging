@@ -55,6 +55,10 @@ from functools import partial
 import jax
 import jax.numpy as jnp
 import flax.linen as nn
+# jaxpruner (unmaintained upstream) still calls jax.tree_map, an alias JAX
+# removed in 0.6; restore it so stock jaxpruner works on newer JAX.
+if not hasattr(jax, "tree_map"):
+    jax.tree_map = jax.tree_util.tree_map
 import jaxpruner
 import numpy as np
 import optax

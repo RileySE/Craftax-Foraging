@@ -7,7 +7,20 @@ from jax._src.lax.lax import optimization_barrier_p as _optimization_barrier_p
 # jax 0.4.33 has no vmap rule for jax.lax.optimization_barrier (later releases
 # add one), and update_mobs uses it under the env's vmap. The barrier is an
 # identity, so it batches by passing the batch dimensions straight through.
-if _optimization_barrier_p not in _batching.primitive_batchers:
+# Newer JAX (checked: 0.10.2, 0.12.1) registers its own rule in
+# fancy_primitive_batchers and makes primitive_batchers a write-only proxy onto
+# it, so look in both tables and only fill the gap on old versions.
+def _has_batching_rule(prim):
+    for table in (getattr(_batching, "fancy_primitive_batchers", None), _batching.primitive_batchers):
+        try:
+            if table is not None and prim in table:
+                return True
+        except TypeError:  # the write-only proxy
+            pass
+    return False
+
+
+if not _has_batching_rule(_optimization_barrier_p):
     _batching.primitive_batchers[_optimization_barrier_p] = lambda args, dims: (
         _optimization_barrier_p.bind(*args),
         dims,
