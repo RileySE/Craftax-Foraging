@@ -6,7 +6,8 @@
 #   ~/envs/forage_py312_jax0121/bin/python -m pip install -r requirements_py312_jax0121.txt
 #   ~/envs/forage_py312_jax0121/bin/python -m pip install --no-deps -e .
 # Notes: JAX >= 0.11 needs Python >= 3.12. pandas is held below 3 and wandb at
-# 0.18.7 (older wandb clients broke against the W&B server). distrax 0.1.9
+# 0.18.7 (older wandb clients broke against the W&B server). filelock is
+# needed for ppo_rnn.py's size-capped persistent compilation cache. distrax 0.1.9
 # depends on tfp-nightly, so that is pinned to a specific build. Checkpoints
 # written by this env (NumPy 2 pickles) cannot be loaded by NumPy 1.x envs.
 absl-py==2.5.1
@@ -30,6 +31,7 @@ dm-tree==0.1.10
 docker-pycreds==0.4.0
 etils==1.15.0
 Farama-Notifications==0.0.6
+filelock==4.3.1
 flax==0.12.12
 fonttools==4.68.0
 frozenlist==1.8.0
@@ -39,25 +41,25 @@ gcsfs==2026.10.1
 gitdb==4.0.12
 GitPython==3.2.1
 google-api-core==2.33.0
-google-auth==2.63.1
 google-auth-oauthlib==1.5.0
+google-auth==2.63.1
 google-cloud-core==2.8.0
-google-cloud-storage==3.17.2
 google-cloud-storage-control==1.12.0
+google-cloud-storage==3.17.2
 google-crc32c==1.9.0
 google-resumable-media==2.11.0
 googleapis-common-protos==1.75.0
 grpc-google-iam-v1==0.14.4
-grpcio==1.85.3
 grpcio-status==1.71.2
+grpcio==1.85.3
 gymnasium==1.4.0
 gymnax==0.0.9
 humanize==4.17.0
 idna==3.20
 ImageIO==2.38.2
-jax==0.12.1
 jax-cuda12-pjrt==0.12.1
 jax-cuda12-plugin==0.12.1
+jax==0.12.1
 jaxlib==0.12.1
 kiwisolver==1.5.1
 markdown-it-py==4.3.0
@@ -104,8 +106,8 @@ pyparsing==3.3.3
 python-dateutil==4.0.0
 pytz==2026.6
 PyYAML==6.0.4
-requests==2.34.2
 requests-oauthlib==2.0.0
+requests==2.34.2
 rich==15.0.0
 scipy==1.18.1
 seaborn==0.13.2
