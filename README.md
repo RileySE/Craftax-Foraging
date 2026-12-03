@@ -22,10 +22,13 @@ Setup is broadly similar to Craftax. Install Jaxpruner as above, then while in t
 pip install -e .
 ```
 ## JAX
-Finally, a specific version of GPU JAX is required (version 4.3). For an Nvidia GPU, run the following:
+The code runs on JAX 0.4.33 and on JAX 0.12.1 (Python >= 3.12; needed for Blackwell GPUs such as the RTX PRO 6000). The tested JAX 0.12.1 environment is pinned in `requirements_py312_jax0121.txt`, which also installs Jaxpruner, so the manual Jaxpruner step above is not needed with it:
 ```
-pip install -U "jax[cuda12_pip]" -f https://storage.googleapis.com/jax-releases/jax_cuda_releases.html
+conda create -y -p <env> python=3.12.16
+<env>/bin/python -m pip install -r requirements_py312_jax0121.txt
+<env>/bin/python -m pip install --no-deps -e .
 ```
+Runs on different JAX versions are not seed-for-seed reproducible against each other, and checkpoints written under JAX 0.12.1 (NumPy 2) cannot be loaded by a JAX 0.4.33 (NumPy 1) environment.
 Note that a GPU with at least 24 GB of memory is required to run the experiments in the paper.
 
 # 📈 Experiments
