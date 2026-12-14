@@ -1,4 +1,5 @@
 import argparse
+import gc
 import glob
 import gzip
 import os
@@ -2486,11 +2487,28 @@ def run_ppo(config, checkpoint=None, weights_only=False):
     checkpoint_interval = config.get("CHECKPOINT_INTERVAL", 0)
     checkpoint_keep = config.get("CHECKPOINT_KEEP", 0)
 
+    def _host_copy(tree):
+        # Read the carry to host through a throwaway on-device copy, never
+        # directly: jax.device_get caches the host copy on the jax.Array it
+        # reads, so reading the carry itself would keep a second checkpoint-
+        # sized host copy alive for as long as the (donated) carry's array
+        # objects live, which is at least until the gc.collect() after the
+        # next step (see the outer loop). Deleting the copy explicitly releases
+        # its device and host buffers as soon as the checkpoint is written.
+        # Numerics and the compiled step program are unchanged, so bitwise
+        # resume is unaffected.
+        snapshot = jax.tree_util.tree_map(jnp.copy, tree)
+        try:
+            return jax.device_get(snapshot)
+        finally:
+            for x in jax.tree_util.tree_leaves(snapshot):
+                x.delete()
+
     def _write_checkpoint(runner_state, outer_iter):
         # Checkpoints capture the loop carry at the start of outer iteration
         # `outer_iter` (all repeats), i.e. exactly the state --resume_from
         # restarts from. update_step is shared across repeats; read repeat 0.
-        update_step = int(np.asarray(jax.device_get(runner_state[-1]))[0])
+        update_step = int(np.asarray(_host_copy(runner_state[-1]))[0])
         run_out_path = os.path.join(config["OUTPUT_PATH"], wandb.run.id)
         os.makedirs(run_out_path, exist_ok=True)
         payload = {
@@ -2500,7 +2518,7 @@ def run_ppo(config, checkpoint=None, weights_only=False):
             "update_step": update_step,
             "outer_iter": outer_iter,
             "wandb_run_id": wandb.run.id,
-            "leaves": jax.device_get(jax.tree_util.tree_leaves(runner_state)),
+            "leaves": _host_copy(jax.tree_util.tree_leaves(runner_state)),
         }
         out_filename = os.path.join(run_out_path, "checkpoint_{}.pkl.gz".format(update_step))
         # Write-then-rename so an interrupt mid-write can't leave a truncated
@@ -2561,6 +2579,23 @@ def run_ppo(config, checkpoint=None, weights_only=False):
             _write_checkpoint(runner_state, outer_iter)
         runner_state, metric = step_jit(runner_state)
         metrics.append(metric)
+        # Free the reference cycles the step's host callbacks leave behind
+        # every iteration, and with them the previous carry. step_jit has host
+        # callbacks, so JAX always dispatches it through its Python path, and
+        # the callbacks run inside that call. A cycle created in a callback
+        # (matplotlib's mathtext parser, used for the grad-viz figure's log-axis
+        # tick labels, raises and catches pyparsing exceptions every time)
+        # keeps its frames alive, and on Python 3.11+ a surviving frame holds
+        # its caller's frame, so the whole stack down to the dispatch frames
+        # holding the carry passed to step_jit stays alive with it. The cycles
+        # are promoted to the oldest GC generation while those frames are still
+        # running, and with ~1M long-lived objects CPython only does a full
+        # collection every few dozen iterations. Before this, each iteration
+        # leaked the old carry, plus the checkpoint host copy device_get had
+        # cached on it (0.4-1.3 GiB per iteration on JAX 0.12.1, until cluster
+        # jobs OOMed). One full collection per outer iteration is cheap
+        # next to the iteration itself.
+        gc.collect()
 
     # Final checkpoint: the loop carry at the end of the last training
     # iteration, i.e. the state --resume_from needs to continue (or fine-tune)
