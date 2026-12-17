@@ -1,2 +1,3 @@
 include forageworld/craftax/assets/*
 include forageworld/craftax_classic/assets/*
+include forageworld/craftax_upstream/craftax/assets/*
