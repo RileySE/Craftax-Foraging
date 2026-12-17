@@ -513,9 +513,12 @@ class FastVideoRenderer(object):
 # through matplotlib. Apply OUTSIDE of OptimisticResetVecEnvWrapper /
 # BatchEnvWrapper so state is already batched and env_idx can be sliced out.
 class FastVideoWrapper(GymnaxWrapper):
+    # render_fn(state, block_pixel_size) draws one frame from one env's state;
+    # None means Forageworld's render_craftax_pixels. Other tasks pass their
+    # own (--task craftax: forageworld.craftax_task.make_video_frame_renderer).
     def __init__(self, env: environment.Environment, output_path='./',
                  frames_per_file=500, do_videos=True,
-                 env_idx=0, block_pixel_size=16, fps=10):
+                 env_idx=0, block_pixel_size=16, fps=10, render_fn=None):
         super().__init__(env)
         self.output_path = output_path
         self.frames_per_file = frames_per_file
@@ -523,6 +526,7 @@ class FastVideoWrapper(GymnaxWrapper):
         self.env_idx = env_idx
         self.block_pixel_size = block_pixel_size
         self.fps = fps
+        self.render_fn = render_craftax_pixels if render_fn is None else render_fn
         self._renderer = None  # lazily created on first host callback
 
     def _emit_frame(self, frame, done):
@@ -558,7 +562,7 @@ class FastVideoWrapper(GymnaxWrapper):
             raw = state.env_state if hasattr(state, 'env_state') else state
             single_state = jax.tree.map(lambda x: x[self.env_idx], raw)
             single_done = done[self.env_idx]
-            frame = render_craftax_pixels(single_state, self.block_pixel_size)
+            frame = self.render_fn(single_state, self.block_pixel_size)
             frame_u8 = jnp.clip(frame, 0, 255).astype(jnp.uint8)
             jax.debug.callback(self._emit_frame, frame_u8, single_done, ordered=True)
 

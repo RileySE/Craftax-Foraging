@@ -112,6 +112,17 @@ from forageworld.connectome_utils import (
 )
 
 
+# Values of --task.
+TASKS = ('forageworld', 'craftax')
+
+# Options that shape the Forageworld world, which --task craftax (the original
+# game, played as it is) does not have.
+FORAGEWORLD_ONLY_FLAGS = (
+    'map_size', 'max_cows', 'predators', 'reward_function', 'featureless_world',
+    'stripped_world', 'random_start', 'directional_vision',
+)
+
+
 def build_parser():
     parser = argparse.ArgumentParser(description="Run sparsity PPO.")
     parser.add_argument("--prune_step", type=int, default=20000, help="Step to prune")
@@ -127,6 +138,19 @@ def build_parser():
                              "for evaluating a trained agent, e.g. via this entrypoint with --init_from (to load the "
                              "trained weights into fresh stripped-world environments) and --lr 0, not for training.")
     parser.add_argument("--run_name", type=str, default="default_run", help="Name of the run")
+    parser.add_argument("--task", type=str, default="forageworld", choices=TASKS,
+                        help="The task to train on: 'forageworld' (default), or 'craftax', the original Craftax game "
+                             "Forageworld was forked from, as a control. The craftax task runs upstream Craftax "
+                             "v1.7.0, vendored unmodified in forageworld/craftax_upstream (see UPSTREAM.md there for "
+                             "how it differs from the version Forageworld forked), under the same training, logging "
+                             "and checkpointing code: its full 43-action space (so it implies --full_action_space), "
+                             "its 48x48 world with 9 floors, its reward and its termination. The Forageworld world "
+                             "options ({}) do not apply to it and are rejected; --env_name must be "
+                             "Craftax-Symbolic-v1. Maps still come from the --env_seed stream, each from a logged "
+                             "integer map seed that --replay_map_seed can replay. The auxiliary loss's target is the "
+                             "player's displacement from its starting position, the centre of the overworld; on "
+                             "other floors that is the difference between coordinates on different maps.".format(
+                                 ", ".join("--" + name for name in FORAGEWORLD_ONLY_FLAGS)))
     parser.add_argument("--env_name", type=str, default="Craftax-Symbolic-v1", help="Environment name")
     parser.add_argument("--sparse_alg", type=str, default="magnitude", help="options, magnitude, no_prune, saliency, random")
     parser.add_argument("--gpu_id", type=int, default=0, help="GPU ID")
@@ -164,8 +188,8 @@ def build_parser():
                              "seed, i.e. a value from the map_seed column of the scalar CSVs, to reproduce that "
                              "episode's starting world. Only the map is reproduced: the agent and the in-episode "
                              "dynamics (mob spawns, etc.) still vary. The world also depends on the map-shaping "
-                             "flags (--map_size, --featureless_world, --random_start, --max_cows, --env_name), so "
-                             "pass the same values the logged run used.")
+                             "flags (--task, --map_size, --featureless_world, --random_start, --max_cows, "
+                             "--env_name), so pass the same values the logged run used.")
     parser.add_argument("--use_wandb", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--save_policy", action=argparse.BooleanOptionalAction, default=False)
     parser.add_argument("--num_repeats", type=int, default=1, help="Number of repeats")
@@ -444,6 +468,38 @@ def kernel_init_conflict(flags):
     return None
 
 
+def resolve_task_options(flags, explicit):
+    """Apply what --task craftax implies to `flags` (option name -> value),
+    which is modified in place, and return an error message if it is combined
+    with an option it cannot honor, else None. `explicit` holds the names of
+    the options typed on the command line.
+
+    Shared by parse_args and the resume path, whose flags also carry the
+    checkpoint's stored values. The original game has Craftax's full action
+    space, so --full_action_space is turned on unless typed. The Forageworld
+    world options are rejected when typed and otherwise recorded as None, so
+    the run config does not claim values that never applied. Leaves a
+    forageworld run's flags untouched.
+    """
+    if flags.get('task', 'forageworld') != 'craftax':
+        return None
+    typed = [name for name in FORAGEWORLD_ONLY_FLAGS if name in explicit]
+    if typed:
+        return ("--task craftax plays the original Craftax game (48x48 world, its own mobs and reward), "
+                "so these Forageworld world options do not apply: {}".format(
+                    ", ".join(f"--{name}" for name in typed)))
+    if flags.get('env_name') != 'Craftax-Symbolic-v1':
+        return "--task craftax supports only --env_name Craftax-Symbolic-v1"
+    if 'full_action_space' not in explicit:
+        flags['full_action_space'] = True
+    if not flags.get('full_action_space'):
+        return ("--task craftax uses Craftax's full action space; the reduced one is Forageworld's "
+                "(--no-full_action_space)")
+    for name in FORAGEWORLD_ONLY_FLAGS:
+        flags[name] = None
+    return None
+
+
 def feedforward_conflict(flags):
     """Return an error message if `flags` (option name -> value) combine
     --feedforward_network with an option it cannot honor, else None.
@@ -481,6 +537,9 @@ def parse_args():
         # Injected by utils/auto_resume.py via sbatch --export so submission
         # scripts become resumable without editing their command lines.
         args.auto_resume = True
+    conflict = resolve_task_options(vars(args), parse_explicit_args())
+    if conflict:
+        parser.error(conflict)
     if args.truncate_backprop < 0:
         parser.error("--truncate_backprop must be >= 0 (0 disables truncation)")
     if args.checkpoint_interval < 0:
@@ -1057,6 +1116,101 @@ def load_connectome_constraints_cellstats(pkl_filepath):
 REPEATS_AXIS = "repeats"
 
 
+def make_forageworld_env(config):
+    """The unwrapped environment for --task forageworld, whether its
+    observation is symbolic, and the first layer's kwargs for the compact
+    observation (empty when the observation is not compact)."""
+    # Define static params, modify based on command line flags and pass to env object to hold during runtime
+    # We modify static params here because there's a number of core game logic functions that take static params
+    # And don't take the normal "params" blob
+    static_params = craftax_state.StaticEnvParams()
+    if config['REWARD_FUNCTION'] == 'vanilla':
+        static_params.reward_func = 'vanilla'
+    if config['FEATURELESS_WORLD']:
+        static_params.featureless_world = True
+    static_params.stripped_world = config.get('STRIPPED_WORLD', False)
+    static_params.predators = config['PREDATORS']
+    if config['RANDOM_START']:
+        static_params.random_start = True
+    static_params.map_size = (config['MAP_SIZE'],config['MAP_SIZE'])
+    static_params.directional_vision = config['DIRECTIONAL_VISION']
+    static_params.replay_map_seed = config.get('REPLAY_MAP_SEED')
+
+    static_params.max_passive_mobs = config['MAX_COWS']
+    # The reduced action space has no DESCEND/ASCEND, so the agent never leaves
+    # level 0 and the other 8 levels need not be stored. This changes the env
+    # state's shapes (not its level-0 contents), so --resume_from checkpoints
+    # written before single-level storage no longer restore; --init_from, which
+    # only loads network weights, still works.
+    static_params.single_level = not config['FULL_ACTION_SPACE']
+    # Nor can it shoot or cast (SHOOT_ARROW / CAST_*), so player projectiles
+    # never exist and their per-step update can be skipped.
+    static_params.player_projectiles = config['FULL_ACTION_SPACE']
+    # For the same reason most of the symbolic observation is always 0, so it
+    # is replaced by the compact one, which leaves those elements out
+    # (renderer.COMPACT_SYMBOLIC_OBS_INDEX). Only for the networks whose first
+    # layer is a Dense on the observation, which then keeps the full
+    # observation's kernel (ObservationDense); --simpler_network and
+    # --no_memory get the full observation as before.
+    uses_observation_dense = not config['NO_MEMORY'] and (
+        config['SIMPLE_NETWORK'] or not config['SIMPLER_NETWORK']
+    )
+    static_params.compact_obs = (
+        not config['FULL_ACTION_SPACE']
+        and config['ENV_NAME'] == 'Craftax-Symbolic-v1'
+        and uses_observation_dense
+    )
+    # Where the compact observation's elements sit in the full one: the first
+    # layer's kernel rows they use. An action appended by --action_in_obs
+    # stays last.
+    obs_layer_kwargs = {}
+    if static_params.compact_obs:
+        obs_index, full_obs_dim = COMPACT_SYMBOLIC_OBS_INDEX, SYMBOLIC_OBS_DIM
+        if config['ACTION_IN_OBS']:
+            obs_index, full_obs_dim = np.append(obs_index, full_obs_dim), full_obs_dim + 1
+        obs_layer_kwargs = dict(
+            obs_index=tuple(int(i) for i in obs_index), full_obs_dim=full_obs_dim
+        )
+
+    if config["ENV_NAME"] == "Craftax-Classic-Symbolic-v1":
+        from forageworld.craftax_classic.envs.craftax_symbolic_env import (
+            CraftaxClassicSymbolicEnv,
+        )
+
+        env = CraftaxClassicSymbolicEnv()
+        is_symbolic = True
+    elif config["ENV_NAME"] == "Craftax-Classic-Pixels-v1":
+        from forageworld.craftax_classic.envs.craftax_pixels_env import (
+            CraftaxClassicPixelsEnv,
+        )
+
+        env = CraftaxClassicPixelsEnv()
+        is_symbolic = False
+    elif config["ENV_NAME"] == "Craftax-Symbolic-v1":
+        from forageworld.craftax.envs.craftax_symbolic_env import CraftaxSymbolicEnv
+
+        env = CraftaxSymbolicEnv(static_params)
+        is_symbolic = True
+    elif config["ENV_NAME"] == "Craftax-Pixels-v1":
+        from forageworld.craftax.envs.craftax_pixels_env import CraftaxPixelsEnv
+
+        env = CraftaxPixelsEnv(static_params)
+        is_symbolic = False
+    else:
+        raise ValueError(f"Unknown env: {config['ENV_NAME']}")
+    return env, is_symbolic, obs_layer_kwargs
+
+
+def make_craftax_env(config):
+    """make_forageworld_env for --task craftax: the original Craftax game
+    (forageworld/craftax_task.py), whose observation is never compact."""
+    from forageworld.craftax_task import CraftaxTaskSymbolicEnv
+
+    assert config["ENV_NAME"] == "Craftax-Symbolic-v1" and config["FULL_ACTION_SPACE"]
+    env = CraftaxTaskSymbolicEnv(replay_map_seed=config.get('REPLAY_MAP_SEED'))
+    return env, True, {}
+
+
 def make_train(config):
     config["NUM_UPDATES"] = (
         config["TOTAL_TIMESTEPS"] // config["NUM_ENV_STEPS"] // config["NUM_ENVS"] // config['UPDATES_PER_VIZ']
@@ -1194,84 +1348,10 @@ def make_train(config):
         ]
         return jax.tree_util.tree_unflatten(treedef, restored)
 
-    # Define static params, modify based on command line flags and pass to env object to hold during runtime
-    # We modify static params here because there's a number of core game logic functions that take static params
-    # And don't take the normal "params" blob
-    static_params = craftax_state.StaticEnvParams()
-    if config['REWARD_FUNCTION'] == 'vanilla':
-        static_params.reward_func = 'vanilla'
-    if config['FEATURELESS_WORLD']:
-        static_params.featureless_world = True
-    static_params.stripped_world = config.get('STRIPPED_WORLD', False)
-    static_params.predators = config['PREDATORS']
-    if config['RANDOM_START']:
-        static_params.random_start = True
-    static_params.map_size = (config['MAP_SIZE'],config['MAP_SIZE'])
-    static_params.directional_vision = config['DIRECTIONAL_VISION']
-    static_params.replay_map_seed = config.get('REPLAY_MAP_SEED')
-
-    static_params.max_passive_mobs = config['MAX_COWS']
-    # The reduced action space has no DESCEND/ASCEND, so the agent never leaves
-    # level 0 and the other 8 levels need not be stored. This changes the env
-    # state's shapes (not its level-0 contents), so --resume_from checkpoints
-    # written before single-level storage no longer restore; --init_from, which
-    # only loads network weights, still works.
-    static_params.single_level = not config['FULL_ACTION_SPACE']
-    # Nor can it shoot or cast (SHOOT_ARROW / CAST_*), so player projectiles
-    # never exist and their per-step update can be skipped.
-    static_params.player_projectiles = config['FULL_ACTION_SPACE']
-    # For the same reason most of the symbolic observation is always 0, so it
-    # is replaced by the compact one, which leaves those elements out
-    # (renderer.COMPACT_SYMBOLIC_OBS_INDEX). Only for the networks whose first
-    # layer is a Dense on the observation, which then keeps the full
-    # observation's kernel (ObservationDense); --simpler_network and
-    # --no_memory get the full observation as before.
-    uses_observation_dense = not config['NO_MEMORY'] and (
-        config['SIMPLE_NETWORK'] or not config['SIMPLER_NETWORK']
-    )
-    static_params.compact_obs = (
-        not config['FULL_ACTION_SPACE']
-        and config['ENV_NAME'] == 'Craftax-Symbolic-v1'
-        and uses_observation_dense
-    )
-    # Where the compact observation's elements sit in the full one: the first
-    # layer's kernel rows they use. An action appended by --action_in_obs
-    # stays last.
-    obs_layer_kwargs = {}
-    if static_params.compact_obs:
-        obs_index, full_obs_dim = COMPACT_SYMBOLIC_OBS_INDEX, SYMBOLIC_OBS_DIM
-        if config['ACTION_IN_OBS']:
-            obs_index, full_obs_dim = np.append(obs_index, full_obs_dim), full_obs_dim + 1
-        obs_layer_kwargs = dict(
-            obs_index=tuple(int(i) for i in obs_index), full_obs_dim=full_obs_dim
-        )
-
-    if config["ENV_NAME"] == "Craftax-Classic-Symbolic-v1":
-        from forageworld.craftax_classic.envs.craftax_symbolic_env import (
-            CraftaxClassicSymbolicEnv,
-        )
-
-        env = CraftaxClassicSymbolicEnv()
-        is_symbolic = True
-    elif config["ENV_NAME"] == "Craftax-Classic-Pixels-v1":
-        from forageworld.craftax_classic.envs.craftax_pixels_env import (
-            CraftaxClassicPixelsEnv,
-        )
-
-        env = CraftaxClassicPixelsEnv()
-        is_symbolic = False
-    elif config["ENV_NAME"] == "Craftax-Symbolic-v1":
-        from forageworld.craftax.envs.craftax_symbolic_env import CraftaxSymbolicEnv
-
-        env = CraftaxSymbolicEnv(static_params)
-        is_symbolic = True
-    elif config["ENV_NAME"] == "Craftax-Pixels-v1":
-        from forageworld.craftax.envs.craftax_pixels_env import CraftaxPixelsEnv
-
-        env = CraftaxPixelsEnv(static_params)
-        is_symbolic = False
+    if config.get('TASK', 'forageworld') == 'craftax':
+        env, is_symbolic, obs_layer_kwargs = make_craftax_env(config)
     else:
-        raise ValueError(f"Unknown env: {config['ENV_NAME']}")
+        env, is_symbolic, obs_layer_kwargs = make_forageworld_env(config)
     env_params = env.default_params
 
     # Restrict action space
@@ -1311,11 +1391,20 @@ def make_train(config):
         env_viz = AutoResetEnvWrapper(env_viz)
         env_viz = BatchEnvWrapper(env_viz, num_envs=config["NUM_ENVS"])
 
+    # Video frames come from the task's own pixel renderer (None means
+    # Forageworld's). Craftax's is only built when videos are on, since it
+    # processes its textures on first use.
+    render_video_frame = None
+    if config.get('TASK', 'forageworld') == 'craftax' and not config['NO_VIDEOS']:
+        from forageworld.craftax_task import make_video_frame_renderer
+
+        render_video_frame = make_video_frame_renderer()
     env_viz = FastVideoWrapper(
         env_viz,
         output_path=config['OUTPUT_PATH'],
         frames_per_file=config['FRAMES_PER_FILE'],
         do_videos=not config['NO_VIDEOS'],
+        render_fn=render_video_frame,
     )
 
     def linear_schedule(count):
@@ -2699,6 +2788,27 @@ if __name__ == "__main__":
             config[key.upper()] = value
         for key, value in vars(args).items():
             config.setdefault(key.upper(), value)
+        # Checkpoints written before --task existed are Forageworld's, which
+        # the setdefault above already gives them unless --task was typed.
+        stored_task = checkpoint["config"].get("TASK", "forageworld")
+        if config["TASK"] != stored_task and not init_only:
+            raise ValueError(
+                "Cannot resume a --task {} checkpoint as --task {}: the two tasks' environments differ. "
+                "--init_from loads just the network weights, which works where the networks have the "
+                "same shapes".format(stored_task, config["TASK"])
+            )
+        # As in parse_args, which cannot see a --task stored in the checkpoint.
+        flags = {key.lower(): value for key, value in config.items()}
+        conflict = resolve_task_options(flags, explicit_args)
+        if conflict:
+            raise ValueError("{} (options not typed on this command line come from the checkpoint's "
+                             "stored config)".format(conflict))
+        for name in ('full_action_space',) + FORAGEWORLD_ONLY_FLAGS:
+            config[name.upper()] = flags[name]
+            if config[name.upper()] is None and config["TASK"] == "forageworld":
+                # Stored as None by a craftax run whose weights --init_from
+                # loads into a Forageworld one, which needs actual values.
+                config[name.upper()] = getattr(args, name)
         conflict = kernel_init_conflict({key.lower(): value for key, value in config.items()})
         if conflict:
             # parse_args already rejected clashes among the typed flags, so at
