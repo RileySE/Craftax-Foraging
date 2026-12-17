@@ -419,7 +419,12 @@ def build_parser():
                              "--resume_from, but the run length comes from --total_timesteps as for a fresh run "
                              "rather than continuing the checkpoint's schedule. With --auto_resume, a checkpoint "
                              "found in --output_path wins, so an interrupted evaluation resumes itself instead of "
-                             "restarting from the pretrained weights.")
+                             "restarting from the pretrained weights. Weights also load across --task (the two "
+                             "games' observations have the same layout), and then the action space is the new "
+                             "task's default unless typed. Across action spaces, the actor head keeps the first "
+                             "17 actions' weights, which mean the same in both: going to the full space, the "
+                             "other 26 start from this run's fresh initialization, and going to the reduced one "
+                             "they are dropped.")
     parser.add_argument('--auto_resume', action=argparse.BooleanOptionalAction, default=False,
                         help="At startup, scan output_path for training checkpoints left by a previous (interrupted) "
                              "run of this configuration and resume from the one with the highest update step, exactly "
@@ -1116,6 +1121,40 @@ def load_connectome_constraints_cellstats(pkl_filepath):
 REPEATS_AXIS = "repeats"
 
 
+# Size of the reduced action space (--no-full_action_space, Forageworld's
+# default): the first this many actions of the full one. The full action space
+# is the same 43 actions in Forageworld and Craftax (identical Action enums).
+REDUCED_ACTION_SPACE_SIZE = 17
+
+
+def _is_action_head_leaf(fresh_leaf, saved_leaf, num_actions, saved_num_actions):
+    """Whether a network parameter is the actor head's, whose last axis indexes
+    the actions, as seen from a checkpoint whose run had saved_num_actions
+    actions while this one has num_actions. Only the actor head's last axis
+    depends on the action count (--action_in_obs adds a single input, whatever
+    the count), so it is the only parameter that differs in shape in exactly
+    that way."""
+    return (
+        fresh_leaf.ndim == saved_leaf.ndim
+        and fresh_leaf.shape[:-1] == saved_leaf.shape[:-1]
+        and fresh_leaf.shape[-1] == num_actions
+        and saved_leaf.shape[-1] == saved_num_actions
+        and fresh_leaf.dtype == saved_leaf.dtype
+    )
+
+
+def _splice_action_head(fresh_leaf, saved_leaf):
+    """An actor head parameter for this run's action space, taken from one
+    trained on the other. The reduced action space is a prefix of the full
+    one, so action i is the same action in both and its weights carry over.
+    Going from the reduced space to the full one, the actions the checkpoint
+    never had keep this run's fresh initialization (near-zero logits); going
+    the other way, they are dropped and the policy's softmax runs over the
+    rest."""
+    shared = min(fresh_leaf.shape[-1], saved_leaf.shape[-1])
+    return jnp.asarray(fresh_leaf).at[..., :shared].set(jnp.asarray(saved_leaf)[..., :shared])
+
+
 def make_forageworld_env(config):
     """The unwrapped environment for --task forageworld, whether its
     observation is symbolic, and the first layer's kwargs for the compact
@@ -1228,7 +1267,8 @@ def make_train(config):
         config["NUM_ENVS"] * config["NUM_ENV_STEPS"] // config["NUM_MINIBATCHES"]
     )
 
-    def _restore_runner_state(fresh_runner_state, saved_leaves, weights_only=False):
+    def _restore_runner_state(fresh_runner_state, saved_leaves, weights_only=False,
+                              saved_config=None):
         """Replace every array leaf of the freshly initialized runner state with
         the corresponding leaf from a checkpoint (or, with weights_only, just
         the network and optimizer ones). The tree structure and all
@@ -1238,6 +1278,9 @@ def make_train(config):
         total_timesteps, ...) take effect on resume. A structural conflict
         (different network size, env count, map size, repeat count, ...) shows
         up as a leaf count or shape/dtype mismatch and raises.
+
+        With weights_only, the checkpoint's run (saved_config) may also have a
+        different action space: see _splice_action_head.
         """
         fresh_leaves, treedef = jax.tree_util.tree_flatten_with_path(fresh_runner_state)
         saved_leaves = list(saved_leaves)
@@ -1256,8 +1299,9 @@ def make_train(config):
                         "commit that wrote it, or load just its weights with --init_from."
                     )
                 raise ValueError(
-                    "Cannot resume: checkpoint state {} has shape {} / dtype {} "
+                    "Cannot {}: checkpoint state {} has shape {} / dtype {} "
                     "but the current configuration expects shape {} / dtype {}.{}".format(
+                        "load weights" if weights_only else "resume",
                         jax.tree_util.keystr(path),
                         saved_leaf.shape, saved_leaf.dtype,
                         fresh_leaf.shape, fresh_leaf.dtype,
@@ -1294,10 +1338,37 @@ def make_train(config):
                         len(saved_leaves), len(param_leaves)
                     )
                 )
+            # The two action spaces' sizes; equal unless the checkpoint's run
+            # had the other one (e.g. a Forageworld run's weights loaded into
+            # --task craftax, which always has the full one).
+            num_actions = _num_actions(config['FULL_ACTION_SPACE'])
+            saved_num_actions = num_actions if saved_config is None else _num_actions(
+                saved_config.get('FULL_ACTION_SPACE', False)
+            )
             restored = [jnp.asarray(leaf) for _, leaf in fresh_leaves]
+            spliced = []
             for i in param_leaves:
                 path, fresh_leaf = fresh_leaves[i]
-                restored[i] = _checked(path, fresh_leaf, saved_leaves[i])
+                saved_leaf = jnp.asarray(saved_leaves[i])
+                if saved_num_actions != num_actions and _is_action_head_leaf(
+                        fresh_leaf, saved_leaf, num_actions, saved_num_actions):
+                    restored[i] = _splice_action_head(fresh_leaf, saved_leaf)
+                    spliced.append(jax.tree_util.keystr(path))
+                else:
+                    restored[i] = _checked(path, fresh_leaf, saved_leaf)
+            if saved_num_actions != num_actions:
+                if not spliced:
+                    raise ValueError(
+                        "Cannot load weights: the checkpoint's run had {} actions and this one has {}, "
+                        "but no parameter has an action-sized last axis to map".format(
+                            saved_num_actions, num_actions))
+                print("Actor head: the checkpoint's run had {} actions and this one has {}. Loaded the "
+                      "first {} actions' weights{} ({})".format(
+                          saved_num_actions, num_actions, min(saved_num_actions, num_actions),
+                          "; the other {} keep this run's fresh initialization".format(
+                              num_actions - saved_num_actions)
+                          if num_actions > saved_num_actions else "",
+                          ", ".join(spliced)))
             return jax.tree_util.tree_unflatten(treedef, restored)
 
         added_leaves = [
@@ -1353,6 +1424,10 @@ def make_train(config):
     else:
         env, is_symbolic, obs_layer_kwargs = make_forageworld_env(config)
     env_params = env.default_params
+    full_num_actions = env.action_space(env_params).n
+
+    def _num_actions(full_action_space):
+        return full_num_actions if full_action_space else REDUCED_ACTION_SPACE_SIZE
 
     # Restrict action space
     if not config['FULL_ACTION_SPACE']:
@@ -1427,7 +1502,7 @@ def make_train(config):
         if config['FULL_ACTION_SPACE']:
             action_space_size = env.action_space(env_params).n
         else:
-            action_space_size = 17
+            action_space_size = REDUCED_ACTION_SPACE_SIZE
 
 
         if config['NO_MEMORY']:
@@ -2642,7 +2717,7 @@ def run_ppo(config, checkpoint=None, weights_only=False):
     start_iter = 0
     if checkpoint is not None:
         runner_state = train.restore_runner_state(
-            runner_state, checkpoint["leaves"], weights_only
+            runner_state, checkpoint["leaves"], weights_only, checkpoint["config"]
         )
         if weights_only:
             # Fresh environments and counters, so the run starts at iteration 0
@@ -2794,9 +2869,14 @@ if __name__ == "__main__":
         if config["TASK"] != stored_task and not init_only:
             raise ValueError(
                 "Cannot resume a --task {} checkpoint as --task {}: the two tasks' environments differ. "
-                "--init_from loads just the network weights, which works where the networks have the "
-                "same shapes".format(stored_task, config["TASK"])
+                "--init_from loads just the network weights".format(stored_task, config["TASK"])
             )
+        if config["TASK"] != stored_task and "full_action_space" not in explicit_args:
+            # Loading weights into the other task: its action space is the new
+            # task's default rather than the checkpoint's, which for a craftax
+            # checkpoint was forced by that task rather than chosen. A changed
+            # action space is mapped onto the actor head when the weights load.
+            config["FULL_ACTION_SPACE"] = args.full_action_space
         # As in parse_args, which cannot see a --task stored in the checkpoint.
         flags = {key.lower(): value for key, value in config.items()}
         conflict = resolve_task_options(flags, explicit_args)
