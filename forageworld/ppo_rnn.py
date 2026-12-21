@@ -160,6 +160,15 @@ def build_parser():
     parser.add_argument("--num_envs", type=int, default=1024, help="Number of environments")
     parser.add_argument("--total_timesteps", type=float, default=3e9, help="Total timesteps")
     parser.add_argument("--lr", type=float, default=2e-4, help="Learning rate")
+    parser.add_argument("--recurrent_lr_scale", type=float, default=1.0,
+                        help="Multiply the learning rate of the recurrent (hidden-to-hidden) kernel by this factor; "
+                             "every other parameter keeps --lr. It scales that kernel's Adam update, which is exactly "
+                             "Adam with a learning rate of --lr times this factor for it, and it follows the "
+                             "--anneal_lr schedule. Gradient clipping (--max_grad_norm) still uses every parameter's "
+                             "unscaled gradient, and the logged lr is the unscaled one. Under "
+                             "--connectome_freeze_zeros the frozen entries stay frozen and the others train at the "
+                             "scaled rate; under --connectome_freeze the kernel stays frozen. 0 freezes the whole "
+                             "kernel at its initial values. Default 1 leaves the optimizer unchanged.")
     parser.add_argument("--num_env_steps", type=int, default=64, help="Number of environment steps")
     parser.add_argument("--update_epochs", type=int, default=4, help="Number of update epochs")
     parser.add_argument("--num_minibatches", type=int, default=8, help="Number of minibatches")
@@ -525,6 +534,8 @@ def feedforward_conflict(flags):
         incompatible.append('truncate_backprop')
     if flags.get('rnn_hidden_initializer', 'orthogonal') != 'orthogonal':
         incompatible.append('rnn_hidden_initializer')
+    if flags.get('recurrent_lr_scale', 1.0) != 1.0:
+        incompatible.append('recurrent_lr_scale')
     if incompatible:
         return "--feedforward_network has no recurrent kernel, so it is incompatible with: {}".format(
             ", ".join(f"--{name}" for name in incompatible)
@@ -549,6 +560,8 @@ def parse_args():
         parser.error("--truncate_backprop must be >= 0 (0 disables truncation)")
     if args.checkpoint_interval < 0:
         parser.error("--checkpoint_interval must be >= 0 (0 disables checkpointing)")
+    if not args.recurrent_lr_scale >= 0:
+        parser.error("--recurrent_lr_scale must be >= 0")
     if args.checkpoint_keep < 0:
         parser.error("--checkpoint_keep must be >= 0 (0 keeps all checkpoints)")
     if args.init_from is not None and args.resume_from is not None:
@@ -699,6 +712,34 @@ def get_rnn_hidden_initializer(name):
             )
         )
     return initializers[name]
+
+
+def scale_updates_at(path, scale):
+    """Return an optax transformation that multiplies the update of the
+    parameter at `path` (a tuple of dict keys) by `scale` and passes every
+    other update through unchanged.
+
+    Chained after Adam, it gives that one parameter its own learning rate:
+    Adam's update is the learning rate times a term that does not depend on
+    it (eps sits inside the normalization), so the result is exactly Adam at
+    scale * lr for that parameter, at every step of a schedule. Raises when
+    the optimizer state is created if no parameter sits at `path`, so a
+    renamed module cannot silently leave the scale unapplied.
+    """
+    def init_fn(params):
+        paths = [tuple(p.key for p in leaf_path) for leaf_path, _ in jax.tree_util.tree_leaves_with_path(params)]
+        if path not in paths:
+            raise ValueError("No parameter at {} to scale the update of; available paths: {}".format(path, paths))
+        return optax.EmptyState()
+
+    def update_fn(updates, state, params=None):
+        scaled = jax.tree_util.tree_map_with_path(
+            lambda leaf_path, update: update * scale if tuple(p.key for p in leaf_path) == path else update,
+            updates,
+        )
+        return scaled, state
+
+    return optax.GradientTransformation(init_fn, update_fn)
 
 
 class ScannedRNN(nn.Module):
@@ -1682,6 +1723,16 @@ def make_train(config):
                 tx,
                 optax.GradientTransformation(_mask_init, _mask_update),
             )
+
+        recurrent_lr_scale = config.get('RECURRENT_LR_SCALE', 1.0)
+        if recurrent_lr_scale != 1.0:
+            # --recurrent_lr_scale: the recurrent kernel (frozen_path, the
+            # same parameter the freeze options act on) gets its own learning
+            # rate. Added only when the scale differs from 1, so a default run
+            # builds exactly the optimizer it did before. The transformation
+            # adds no optimizer state, so checkpoints restore either way.
+            print(f'Recurrent kernel learning rate: --lr x {recurrent_lr_scale}')
+            tx = optax.chain(tx, scale_updates_at(frozen_path, recurrent_lr_scale))
 
         sparsity_config = ConfigDict()
         sparsity_config.sparsity = config["SPARSITY"]
